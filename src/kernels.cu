@@ -2,7 +2,6 @@
 
 #include <cfloat>
 #include <cmath>
-#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -72,7 +71,8 @@ __global__ void layernorm_naive_kernel(const float* __restrict__ x,
     local_sq += v * v;
   }
   const float sum = block_reduce_sum<BLOCK>(local_sum, red);
-  const float sq = block_reduce_sum<BLOCK>(local_sq, red);
+  // A warp may still be reading red[0] as another starts the second reduction.
+  const float sq = block_reduce_sum<BLOCK>(local_sq, red + BLOCK / 32);
   const float mean = sum / hidden;
   const float var = fmaxf(sq / hidden - mean * mean, 0.0f);
   const float inv = rsqrtf(var + 1e-5f);
@@ -86,24 +86,29 @@ __global__ void layernorm_optimized_kernel(const float* __restrict__ x,
                                            const float* __restrict__ gamma,
                                            const float* __restrict__ beta,
                                            float* __restrict__ y, int rows, int hidden) {
-  extern __shared__ float smem[];
+  extern __shared__ float4 s4[];
   __shared__ float red[32];
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x;
   const int vec_n = hidden >> 2;
   const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * hidden);
-  float4* s4 = reinterpret_cast<float4*>(smem);
+  // Shift before squaring: a large common offset can erase a small variance.
+  const float origin = x4[0].x;
   float local_sum = 0.0f;
   float local_sq = 0.0f;
   for (int i = tid; i < vec_n; i += BLOCK) {
-    const float4 v = x4[i];
+    float4 v = x4[i];
+    v.x -= origin;
+    v.y -= origin;
+    v.z -= origin;
+    v.w -= origin;
     s4[i] = v;
     local_sum += v.x + v.y + v.z + v.w;
     local_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
   }
   const float sum = block_reduce_sum<BLOCK>(local_sum, red);
-  const float sq = block_reduce_sum<BLOCK>(local_sq, red);
+  const float sq = block_reduce_sum<BLOCK>(local_sq, red + BLOCK / 32);
   const float mean = sum / hidden;
   const float var = fmaxf(sq / hidden - mean * mean, 0.0f);
   const float inv = rsqrtf(var + 1e-5f);
@@ -142,7 +147,7 @@ __global__ void softmax_naive_kernel(const float* __restrict__ x, float* __restr
   for (int i = tid; i < hidden; i += BLOCK) {
     local_sum += expf(row_x[i] - row_max);
   }
-  const float sum = block_reduce_sum<BLOCK>(local_sum, red);
+  const float sum = block_reduce_sum<BLOCK>(local_sum, red + BLOCK / 32);
   const float inv = 1.0f / sum;
   for (int i = tid; i < hidden; i += BLOCK) {
     row_y[i] = expf(row_x[i] - row_max) * inv;
@@ -152,14 +157,13 @@ __global__ void softmax_naive_kernel(const float* __restrict__ x, float* __restr
 template <int BLOCK>
 __global__ void softmax_optimized_kernel(const float* __restrict__ x, float* __restrict__ y,
                                          int rows, int hidden) {
-  extern __shared__ float smem[];
+  extern __shared__ float4 s4[];
   __shared__ float red[32];
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x;
   const int vec_n = hidden >> 2;
   const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * hidden);
-  float4* s4 = reinterpret_cast<float4*>(smem);
   float local_max = -FLT_MAX;
   for (int i = tid; i < vec_n; i += BLOCK) {
     const float4 v = x4[i];
@@ -177,7 +181,7 @@ __global__ void softmax_optimized_kernel(const float* __restrict__ x, float* __r
     s4[i] = v;
     local_sum += v.x + v.y + v.z + v.w;
   }
-  const float sum = block_reduce_sum<BLOCK>(local_sum, red);
+  const float sum = block_reduce_sum<BLOCK>(local_sum, red + BLOCK / 32);
   const float inv = 1.0f / sum;
   float4* y4 = reinterpret_cast<float4*>(y + static_cast<size_t>(row) * hidden);
   for (int i = tid; i < vec_n; i += BLOCK) {

@@ -76,10 +76,14 @@ float benchmark(Launch launch, int warmup, int iters) {
   return ms / static_cast<float>(iters);
 }
 
-void verify_layernorm(int hidden) {
+void verify_layernorm(int hidden, bool shifted) {
   const int rows = 8;
   const size_t n = static_cast<size_t>(rows) * hidden;
   auto x = random_host(n, 11, 1.0f, 0.2f);
+  if (shifted) {
+    for (auto& v : x) v += 10000.0f;
+    std::fill_n(x.begin(), hidden, 10000.0f);
+  }
   auto gamma = random_host(hidden, 12, 0.1f, 1.0f);
   auto beta = random_host(hidden, 13, 0.1f, 0.0f);
   float *dx = nullptr, *dg = nullptr, *db = nullptr, *dy = nullptr;
@@ -90,11 +94,14 @@ void verify_layernorm(int hidden) {
   cuda_check(cudaMemcpy(dx, x.data(), n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
   cuda_check(cudaMemcpy(dg, gamma.data(), hidden * sizeof(float), cudaMemcpyHostToDevice), "copy g");
   cuda_check(cudaMemcpy(db, beta.data(), hidden * sizeof(float), cudaMemcpyHostToDevice), "copy b");
+  launch_layernorm_naive(dx, dg, db, dy, rows, hidden);
+  std::vector<float> baseline(n);
+  cuda_check(cudaMemcpy(baseline.data(), dy, n * sizeof(float), cudaMemcpyDeviceToHost), "copy baseline");
   launch_layernorm_optimized(dx, dg, db, dy, rows, hidden);
   cuda_check(cudaDeviceSynchronize(), "verify layernorm");
   std::vector<float> out(n);
   cuda_check(cudaMemcpy(out.data(), dy, n * sizeof(float), cudaMemcpyDeviceToHost), "copy out");
-  double max_abs = 0.0;
+  double max_abs = 0.0, baseline_abs = 0.0;
   for (int r = 0; r < rows; ++r) {
     const float* rx = x.data() + static_cast<size_t>(r) * hidden;
     double mean = 0.0;
@@ -109,18 +116,26 @@ void verify_layernorm(int hidden) {
     const double inv = 1.0 / std::sqrt(var + 1e-5);
     for (int i = 0; i < hidden; ++i) {
       const double ref = (rx[i] - mean) * inv * gamma[i] + beta[i];
-      max_abs = std::max(max_abs, std::abs(ref - out[static_cast<size_t>(r) * hidden + i]));
+      const auto idx = static_cast<size_t>(r) * hidden + i;
+      if (!std::isfinite(out[idx]) || !std::isfinite(baseline[idx]))
+        throw std::runtime_error("non-finite LayerNorm result");
+      max_abs = std::max(max_abs, std::abs(ref - out[idx]));
+      baseline_abs = std::max(baseline_abs, std::abs(ref - baseline[idx]));
     }
   }
   cudaFree(dx); cudaFree(dg); cudaFree(db); cudaFree(dy);
-  std::cout << "verify layernorm max_abs_diff=" << max_abs << " (tolerance 1e-4)\n";
-  if (max_abs > 1e-4) throw std::runtime_error("layernorm verification failed");
+  std::cout << "verify layernorm shifted=" << shifted << " baseline_abs=" << baseline_abs
+            << " opt_abs=" << max_abs << '\n';
+  if (max_abs > 1e-4 || (!shifted && baseline_abs > 1e-4))
+    throw std::runtime_error("layernorm verification failed");
 }
 
 void verify_softmax(int hidden) {
   const int rows = 8;
   const size_t n = static_cast<size_t>(rows) * hidden;
   auto x = random_host(n, 21, 4.0f, 0.0f);
+  std::fill_n(x.begin(), hidden, 1000.f);
+  x[hidden] = 1000.f;
   float *dx = nullptr, *dy = nullptr;
   cuda_check(cudaMalloc(&dx, n * sizeof(float)), "malloc x");
   cuda_check(cudaMalloc(&dy, n * sizeof(float)), "malloc y");
@@ -137,6 +152,8 @@ void verify_softmax(int hidden) {
     for (int i = 0; i < hidden; ++i) sum += std::exp(rx[i] - mx);
     for (int i = 0; i < hidden; ++i) {
       const double ref = std::exp(rx[i] - mx) / sum;
+      if (!std::isfinite(out[static_cast<size_t>(r)*hidden+i]))
+        throw std::runtime_error("non-finite Softmax result");
       max_abs = std::max(max_abs, std::abs(ref - out[static_cast<size_t>(r) * hidden + i]));
     }
   }
@@ -156,7 +173,8 @@ int main(int argc, char** argv) {
               << " rows=" << o.rows << " hidden=" << o.hidden
               << " warmup=" << o.warmup << " iters=" << o.iters << "\n";
 
-    verify_layernorm(o.hidden);
+    verify_layernorm(o.hidden, false);
+    verify_layernorm(o.hidden, true);
     verify_softmax(o.hidden);
 
     const size_t n = static_cast<size_t>(o.rows) * o.hidden;

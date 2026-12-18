@@ -1,58 +1,56 @@
-# CUDA Operator Lab: Fused LayerNorm & Softmax
+# CUDA row-wise operators
 
-CUDA C++ benchmarks for forward kernels for **fused LayerNorm** and **Softmax**, with a naive baseline, correctness check against CPU, and CUDA-event benchmarks on an RTX 3090.
+Two FP32 forward kernels: LayerNorm and Softmax. Each block handles one row
+with 256 threads. The reference variants use scalar strided loads. The vectorized
+variants cache the row in shared memory and use `float4` loads/stores plus warp
+shuffle reductions.
 
-> Personal demo / learning project. It is not a production operator library; no Tensor Cores/FP16/quantization/cutlass integration yet.
+LayerNorm computes variance after subtracting the first element in the row.
+This reduces cancellation in `E[x²] - E[x]²` when values share a large offset.
+If the first element is an outlier, this shift may still leave a large mean.
+The deliberately simple reference still uses that expression; a large-offset
+check shows why the distinction matters.
 
-## Kernels
+## Build and run
 
-- `layernorm_naive_kernel`: one block per row; scalar strided loops; block reduction for sum and sum-of-squares; normalizes in a second global pass.
-- `layernorm_optimized_kernel`:
-  - one block (256 threads) per row;
-  - vectorized `float4` global loads/stores (hidden divisible by 4);
-  - caches the row in dynamic shared memory (up to 8192 floats / 32 KB) to avoid re-reading global memory;
-  - fused mean/var + normalize + affine (`gamma`/`beta`);
-  - warp shuffle + shared-memory block reduction (`__shfl_down_sync`).
-- `softmax_naive_kernel`: scalar strided max/sum/exp passes.
-- `softmax_optimized_kernel`: shared-memory row cache, `float4` loads/stores, fused max reduction + exp/sum reduction, `__expf`.
-
-## Build & run
-
-Tested in WSL2 Ubuntu 22.04, GCC 11.4, CUDA Toolkit 12.8 (`nvcc`), NVIDIA GeForce RTX 3090 (SM 8.6).
+Tested with WSL2 Ubuntu 22.04, GCC 11.4, CUDA 12.8 and an RTX 3090 (SM 8.6).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
 cmake --build build -j
-./build/cuda_operator_lab --rows 4096 --hidden 4096 --iters 50 --warmup 10
+./build/cuda_operator_lab --rows 4096 --hidden 4096 --warmup 100 --iters 1000
 ```
 
-Correctness is checked against a CPU reference on 8 rows (`max_abs_diff` must be < 1e-4).
+The optimized path requires `hidden` divisible by 4 and no greater than 8192.
+The upper bound keeps its dynamic shared memory allocation at or below 32 KiB.
 
-## Measured results (RTX 3090, 4096 × 4096 float32)
+## RTX 3090 measurements
+
+One 1000-iteration run, 100 warmups, 4096 rows × 4096 columns, FP32. Times
+below include kernel launches; effective bandwidth counts one input and one
+output tensor and excludes LayerNorm's `gamma` and `beta` reads.
 
 ```text
-GPU: NVIDIA GeForce RTX 3090 SM 8.6 rows=4096 hidden=4096 warmup=10 iters=50
-verify layernorm max_abs_diff=2.3852e-07 (tolerance 1e-4)
-verify softmax max_abs_diff=2.64153e-10 (tolerance 1e-4)
-layernorm: naive_ms=0.2224 opt_ms=0.1599 speedup=1.39x opt_effective_gbps=839.3
-softmax:   naive_ms=0.2827 opt_ms=0.1798 speedup=1.57x opt_effective_gbps=746.7
+layernorm: naive_ms=0.2568 opt_ms=0.1750 speedup=1.47x opt_effective_gbps=766.8
+softmax:   naive_ms=0.2764 opt_ms=0.1708 speedup=1.62x opt_effective_gbps=785.7
 ```
 
-PyTorch baseline measured with `scripts/bench_torch.py` (CUDA events, same shape/warmup/iters):
+In five shorter runs (`--warmup 20 --iters 100`), LayerNorm speedups were
+1.38, 1.47, 1.33, 1.44 and **0.81**. A single run can reverse the conclusion.
+The baseline runs first and clocks were not pinned. `scripts/bench_torch.py`
+uses separate inputs and a different iteration count; the ratios above are
+against the scalar CUDA kernels only.
 
-```text
-torch layernorm_ms=0.2585 effective_gbps=519.3
-torch softmax_ms=0.1706 effective_gbps=786.7
-```
+The CPU reference checks both ordinary random rows and rows offset by 10,000.
+For the offset case, the naive LayerNorm had max absolute error 347.9, while
+the shifted implementation had error below 3e-7. Softmax tests include a row
+with logits at 1000 to check max-subtraction stability.
 
-So optimized LayerNorm is faster than PyTorch for this shape (~1.62×); optimized Softmax is ~1.57× faster than the naive CUDA kernel but slightly slower than PyTorch's built-in softmax (~0.18 vs ~0.17 ms), which is a useful honest comparison.
+## Scope
 
-## Design trade-offs
-
-- Global memory vs shared memory: why cache the row for LayerNorm/Softmax, and shared-memory size limits (8192 floats = 32 KB).
-- Vectorized `float4` loads/stores require alignment and hidden % 4 == 0; fallback/generic path would be needed for odd hidden sizes.
-- Block reduction: warp shuffle for intra-warp, shared memory for inter-warp; `__syncthreads()` placement; why all threads must participate.
-- Softmax numerical stability: subtract row max before `expf`.
-- LayerNorm variance via `E[x²] - E[x]²` for speed; production would consider two-pass/Welford for extreme values and use FP16/BF16/Tensor Cores.
-- Limitations: no streams/overlap, no half precision, no dynamic shape dispatch, no custom backward, no CUTLASS/TensorRT/ONNX integration; Softmax is slower than PyTorch for this shape, left as an optimization target.
+These are single-row forward kernels, not a production operator library. There
+is no half precision, backward pass, odd-width fallback, dynamic dispatch or
+framework registration. The shared-memory implementation trades another
+global read for a row-sized shared-memory allocation; the best path depends on
+shape and device.
