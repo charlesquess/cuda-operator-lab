@@ -1,0 +1,12 @@
+build/
+*.o
+*.so
+*.a
+
+.ai/
+*.bin
+*.gguf
+*.rknn
+*.onnx
+*.safetensors
+.env*
